@@ -9,6 +9,10 @@ add_executable(chess_engine
     src/bitboard.cpp
     src/position.cpp
     src/movegen.cpp
+    src/eval.cpp
+    src/tt.cpp
+    src/search.cpp
+    src/uci.cpp
     src/main.cpp
 )
 

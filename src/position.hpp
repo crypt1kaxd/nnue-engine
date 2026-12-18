@@ -110,9 +110,12 @@ public:
     bool is_attacked(Square sq, Color by, Bitboard occ) const;
     Bitboard attackers_to(Square sq, Color by, Bitboard occ) const;
     bool in_check(Color c) const { return is_attacked(king_square(c), ~c); }
+    bool has_non_pawn_material(Color c) const;
 
     void make_move(Move m, Undo& undo);
     void unmake_move(Move m, const Undo& undo);
+    void make_null_move(Undo& undo);
+    void unmake_null_move(const Undo& undo);
 
     std::uint64_t compute_zobrist() const;
 

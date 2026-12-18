@@ -431,4 +431,37 @@ void Position::unmake_move(Move m, const Undo& undo) {
     }
 }
 
+bool Position::has_non_pawn_material(Color c) const {
+    return (pieces(c, KNIGHT) | pieces(c, BISHOP) | pieces(c, ROOK) | pieces(c, QUEEN)) != 0;
+}
+
+void Position::make_null_move(Undo& undo) {
+    undo.captured = NO_PIECE;
+    undo.castling = castling_;
+    undo.ep_square = ep_square_;
+    undo.halfmove_clock = halfmove_clock_;
+    undo.fullmove_number = fullmove_number_;
+    undo.hash = hash_;
+
+    if (ep_square_ != NO_SQ) {
+        hash_ ^= ZOBRIST_EP_FILE[file_of(ep_square_)];
+        ep_square_ = NO_SQ;
+    }
+    ++halfmove_clock_;
+    if (side_to_move_ == BLACK) {
+        ++fullmove_number_;
+    }
+    side_to_move_ = ~side_to_move_;
+    hash_ ^= ZOBRIST_SIDE;
+}
+
+void Position::unmake_null_move(const Undo& undo) {
+    side_to_move_ = ~side_to_move_;
+    castling_ = undo.castling;
+    ep_square_ = undo.ep_square;
+    halfmove_clock_ = undo.halfmove_clock;
+    fullmove_number_ = undo.fullmove_number;
+    hash_ = undo.hash;
+}
+
 } // namespace chess

@@ -1,6 +1,7 @@
 #include "bitboard.hpp"
 #include "movegen.hpp"
 #include "position.hpp"
+#include "uci.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -93,6 +94,7 @@ std::uint64_t perft_divide(Position& pos, int depth) {
 
 void print_usage(const char* prog) {
     std::cout << "Usage:\n"
+              << "  " << prog << " [uci]\n"
               << "  " << prog << " perft <depth> [fen]\n"
               << "  " << prog << " perft --verify <depth> [fen]\n"
               << "  " << prog << " divide <depth> [fen]\n"
@@ -113,11 +115,16 @@ bool parse_depth(const char* s, int& depth) {
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        print_usage(argv[0]);
-        return 1;
+        chess::uci::loop();
+        return 0;
     }
 
     std::string_view cmd = argv[1];
+    if (cmd == "uci") {
+        chess::uci::loop();
+        return 0;
+    }
+
     Position pos;
 
     if (cmd == "fen") {
