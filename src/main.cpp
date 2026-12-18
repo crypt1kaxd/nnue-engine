@@ -1,4 +1,5 @@
 #include "bitboard.hpp"
+#include "datagen.hpp"
 #include "movegen.hpp"
 #include "position.hpp"
 #include "uci.hpp"
@@ -98,7 +99,22 @@ void print_usage(const char* prog) {
               << "  " << prog << " perft <depth> [fen]\n"
               << "  " << prog << " perft --verify <depth> [fen]\n"
               << "  " << prog << " divide <depth> [fen]\n"
-              << "  " << prog << " fen [fen]\n";
+              << "  " << prog << " fen [fen]\n"
+              << "  " << prog << " datagen games=<N> nodes=<N> seed=<N> out=<file> [random_plies=<N>]\n"
+              << "  " << prog << " dump <file> <count>\n";
+}
+
+bool parse_u64(std::string_view s, std::uint64_t& out) {
+    if (s.empty()) return false;
+    std::uint64_t val = 0;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+        std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+        if (val > (UINT64_MAX - digit) / 10ULL) return false;
+        val = val * 10ULL + digit;
+    }
+    out = val;
+    return true;
 }
 
 bool parse_depth(const char* s, int& depth) {
@@ -190,6 +206,77 @@ int main(int argc, char* argv[]) {
             return ok ? 0 : 1;
         }
         return 0;
+    }
+
+    if (cmd == "datagen") {
+        chess::datagen::DatagenConfig cfg;
+        bool has_games = false;
+        bool has_nodes = false;
+        bool has_seed = false;
+        bool has_out = false;
+
+        for (int i = 2; i < argc; ++i) {
+            std::string_view arg = argv[i];
+            std::size_t eq = arg.find('=');
+            if (eq == std::string_view::npos) {
+                std::cerr << "Invalid datagen argument (expected key=value): " << arg << "\n";
+                return 1;
+            }
+            std::string_view key = arg.substr(0, eq);
+            std::string_view val = arg.substr(eq + 1);
+
+            if (key == "games") {
+                if (!parse_u64(val, cfg.games)) {
+                    std::cerr << "Invalid games value: " << val << "\n";
+                    return 1;
+                }
+                has_games = true;
+            } else if (key == "nodes") {
+                if (!parse_u64(val, cfg.nodes)) {
+                    std::cerr << "Invalid nodes value: " << val << "\n";
+                    return 1;
+                }
+                has_nodes = true;
+            } else if (key == "seed") {
+                if (!parse_u64(val, cfg.seed)) {
+                    std::cerr << "Invalid seed value: " << val << "\n";
+                    return 1;
+                }
+                has_seed = true;
+            } else if (key == "out") {
+                cfg.out_path = std::string(val);
+                has_out = !cfg.out_path.empty();
+            } else if (key == "random_plies") {
+                std::uint64_t rp = 0;
+                if (!parse_u64(val, rp) || rp > 100) {
+                    std::cerr << "Invalid random_plies value: " << val << "\n";
+                    return 1;
+                }
+                cfg.random_plies = static_cast<int>(rp);
+            } else {
+                std::cerr << "Unknown datagen argument: " << key << "\n";
+                return 1;
+            }
+        }
+
+        if (!has_games || !has_nodes || !has_seed || !has_out) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        return chess::datagen::run_datagen(cfg);
+    }
+
+    if (cmd == "dump") {
+        if (argc < 4) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        std::uint64_t count = 0;
+        if (!parse_u64(argv[3], count)) {
+            std::cerr << "Invalid count: " << argv[3] << "\n";
+            return 1;
+        }
+        return chess::datagen::run_dump(argv[2], count);
     }
 
     print_usage(argv[0]);

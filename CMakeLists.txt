@@ -12,6 +12,7 @@ add_executable(chess_engine
     src/eval.cpp
     src/tt.cpp
     src/search.cpp
+    src/datagen.cpp
     src/uci.cpp
     src/main.cpp
 )
