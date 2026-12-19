@@ -17,7 +17,10 @@ add_executable(chess_engine
     src/main.cpp
 )
 
+find_package(Threads REQUIRED)
+
 target_include_directories(chess_engine PRIVATE src)
+target_link_libraries(chess_engine PRIVATE Threads::Threads)
 
 if(MSVC)
     target_compile_options(chess_engine PRIVATE /O2 /arch:AVX2 /W4)

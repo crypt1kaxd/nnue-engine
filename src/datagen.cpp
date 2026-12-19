@@ -1,16 +1,21 @@
 #include "datagen.hpp"
 
+#include "bitboard.hpp"
+#include "eval.hpp"
 #include "movegen.hpp"
 #include "search.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace chess::datagen {
@@ -30,8 +35,9 @@ constexpr int DRAW_MIN_FULLMOVE = 40;
 constexpr int DRAW_SCORE_CP = 5;
 constexpr int DRAW_CONSEC_PLIES = 20;
 
-constexpr int REPORT_EVERY_GAMES = 100;
+constexpr std::uint64_t REPORT_EVERY_GAMES = 100;
 constexpr std::size_t DATAGEN_TT_MB = 16;
+constexpr std::size_t MERGE_BUFFER_BYTES = 1024ULL * 1024ULL;
 
 // Deterministic 64-bit PRNG (SplitMix64) so identical seeds produce identical files.
 struct Rng {
@@ -60,6 +66,16 @@ struct Rng {
         return static_cast<int>(next_bound(static_cast<std::uint64_t>(2 * amp + 1))) - amp;
     }
 };
+
+std::uint64_t derive_thread_seed(std::uint64_t base_seed, std::size_t thread_idx, std::size_t num_threads) {
+    // Preserve exact Stage 3 output when running single-threaded.
+    if (num_threads == 1) {
+        return base_seed;
+    }
+    std::uint64_t mixed = base_seed ^ ((static_cast<std::uint64_t>(thread_idx) + 1ULL) * 0x9E3779B97F4A7C15ULL);
+    Rng mixer(mixed);
+    return mixer.next();
+}
 
 char piece_to_char(Piece p) {
     constexpr std::string_view chars = "PNBRQKpnbrqk";
@@ -154,6 +170,268 @@ void print_progress(std::uint64_t games_done,
               << std::defaultfloat << "\n" << std::flush;
 }
 
+struct SharedProgress {
+    std::atomic<std::uint64_t> games_done{0};
+    std::atomic<std::uint64_t> positions_saved{0};
+    std::atomic<std::uint64_t> wins{0};
+    std::atomic<std::uint64_t> draws{0};
+    std::atomic<std::uint64_t> losses{0};
+    std::atomic<std::uint64_t> total_plies{0};
+    std::atomic<std::size_t> workers_finished{0};
+};
+
+struct WorkerStats {
+    std::uint64_t positions_saved = 0;
+    std::uint64_t wins = 0;
+    std::uint64_t draws = 0;
+    std::uint64_t losses = 0;
+    std::uint64_t total_plies = 0;
+    bool ok = true;
+    std::string error;
+};
+
+struct PendingSample {
+    Position pos;
+    int white_score;
+};
+
+void run_worker(std::uint64_t games_to_play,
+                std::uint64_t nodes,
+                std::uint64_t thread_seed,
+                int random_plies,
+                const std::string& shard_path,
+                SharedProgress& progress,
+                WorkerStats& stats) {
+    struct FinishGuard {
+        std::atomic<std::size_t>& count;
+        ~FinishGuard() { count.fetch_add(1, std::memory_order_release); }
+    } finish_guard{progress.workers_finished};
+
+    std::ofstream out(shard_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        stats.ok = false;
+        stats.error = "Failed to open shard file: " + shard_path;
+        return;
+    }
+
+    // Each thread owns its own Position, Searcher, transposition table, and RNG.
+    Searcher searcher(DATAGEN_TT_MB);
+    Rng rng(thread_seed);
+
+    std::vector<PendingSample> game_samples;
+    std::vector<std::uint64_t> history;
+    game_samples.reserve(MAX_GAME_PLIES);
+    history.reserve(MAX_GAME_PLIES + 64);
+
+    SearchLimits fixed_limits;
+    fixed_limits.nodes = nodes;
+
+    for (std::uint64_t g = 0; g < games_to_play; ++g) {
+        Position pos;
+        MoveList legal;
+
+        // Play random_plies uniformly random legal moves; retry if game ends early.
+        while (true) {
+            pos.set_fen(STARTPOS_FEN);
+            history.clear();
+            history.push_back(pos.hash());
+
+            bool ended_early = false;
+            for (int rp = 0; rp < random_plies; ++rp) {
+                generate_legal(pos, legal);
+                if (legal.empty() || pos.halfmove_clock() >= 100 || is_threefold_repetition(pos, history)) {
+                    ended_early = true;
+                    break;
+                }
+                std::size_t idx = static_cast<std::size_t>(rng.next_bound(legal.size()));
+                Undo undo;
+                pos.make_move(legal[idx], undo);
+                history.push_back(pos.hash());
+            }
+
+            if (!ended_early) {
+                generate_legal(pos, legal);
+                if (!legal.empty() && pos.halfmove_clock() < 100 && !is_threefold_repetition(pos, history)) {
+                    break;
+                }
+            }
+        }
+
+        searcher.new_game();
+        game_samples.clear();
+
+        int game_result = 0; // +1 White win, 0 draw, -1 Black win
+        int white_win_plies = 0;
+        int black_win_plies = 0;
+        int draw_plies = 0;
+        int total_game_plies = random_plies;
+        int searched_ply = 0;
+
+        while (true) {
+            generate_legal(pos, legal);
+            bool in_check = pos.in_check(pos.side_to_move());
+
+            // Check normal game terminations (checkmate takes precedence over 50-move).
+            if (legal.empty()) {
+                game_result = in_check
+                    ? (pos.side_to_move() == WHITE ? -1 : 1)
+                    : 0;
+                break;
+            }
+            if (pos.halfmove_clock() >= 100 || is_threefold_repetition(pos, history)) {
+                game_result = 0;
+                break;
+            }
+            if (total_game_plies >= MAX_GAME_PLIES) {
+                game_result = 0;
+                break;
+            }
+
+            SearchResult sr = searcher.search(pos, history, fixed_limits);
+            Move best_move = sr.best_move;
+            int white_score = (pos.side_to_move() == WHITE) ? sr.score : -sr.score;
+
+            // Record quiet positions after the opening skip window.
+            if (searched_ply >= SKIP_OPENING_SEARCHED_PLIES &&
+                !in_check &&
+                !best_move.is_capture()) {
+                game_samples.push_back(PendingSample{pos, white_score});
+            }
+
+            // Adjudication: resign if |score| > 1000cp for 4 consecutive plies.
+            if (white_score > RESIGN_SCORE_CP) {
+                ++white_win_plies;
+                black_win_plies = 0;
+                draw_plies = 0;
+            } else if (white_score < -RESIGN_SCORE_CP) {
+                ++black_win_plies;
+                white_win_plies = 0;
+                draw_plies = 0;
+            } else {
+                white_win_plies = 0;
+                black_win_plies = 0;
+            }
+
+            if (white_win_plies >= RESIGN_CONSEC_PLIES) {
+                game_result = 1;
+                break;
+            }
+            if (black_win_plies >= RESIGN_CONSEC_PLIES) {
+                game_result = -1;
+                break;
+            }
+
+            // Adjudication: draw if |score| <= 5cp for 20 consecutive plies after move 40.
+            if (pos.fullmove_number() >= DRAW_MIN_FULLMOVE && std::abs(white_score) <= DRAW_SCORE_CP) {
+                if (++draw_plies >= DRAW_CONSEC_PLIES) {
+                    game_result = 0;
+                    break;
+                }
+            } else {
+                draw_plies = 0;
+            }
+
+            // Add small score noise / near-best choice for the first 10 searched moves.
+            Move move_to_play = best_move;
+            if (searched_ply < DIVERGE_SEARCHED_PLIES) {
+                move_to_play = pick_divergent_move(
+                    pos, history, legal, searcher, nodes, best_move, sr.score, rng);
+            }
+
+            Undo undo;
+            pos.make_move(move_to_play, undo);
+            history.push_back(pos.hash());
+            ++searched_ply;
+            ++total_game_plies;
+        }
+
+        // Write all saved quiet samples from this game with the final game result.
+        for (const PendingSample& s : game_samples) {
+            DataRecord rec = encode_record(s.pos, s.white_score, game_result);
+            out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+        }
+        if (!out) {
+            stats.ok = false;
+            stats.error = "Write error while writing to shard: " + shard_path;
+            return;
+        }
+
+        std::uint64_t saved = static_cast<std::uint64_t>(game_samples.size());
+        std::uint64_t plies = static_cast<std::uint64_t>(total_game_plies);
+
+        stats.positions_saved += saved;
+        stats.total_plies += plies;
+        if (game_result > 0) ++stats.wins;
+        else if (game_result < 0) ++stats.losses;
+        else ++stats.draws;
+
+        progress.positions_saved.fetch_add(saved, std::memory_order_relaxed);
+        progress.total_plies.fetch_add(plies, std::memory_order_relaxed);
+        if (game_result > 0) progress.wins.fetch_add(1, std::memory_order_relaxed);
+        else if (game_result < 0) progress.losses.fetch_add(1, std::memory_order_relaxed);
+        else progress.draws.fetch_add(1, std::memory_order_relaxed);
+        progress.games_done.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    out.flush();
+    if (!out) {
+        stats.ok = false;
+        stats.error = "Flush error on shard: " + shard_path;
+    }
+}
+
+bool merge_shards(const std::string& out_path, const std::vector<std::string>& shard_paths) {
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        std::cerr << "Failed to open output file for merge: " << out_path << "\n";
+        return false;
+    }
+
+    std::vector<char> buffer(MERGE_BUFFER_BYTES);
+
+    for (const std::string& shard : shard_paths) {
+        std::ifstream in(shard, std::ios::binary);
+        if (!in) {
+            std::cerr << "Failed to open shard file for merge: " << shard << "\n";
+            return false;
+        }
+
+        while (in) {
+            in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            std::streamsize got = in.gcount();
+            if (got > 0) {
+                out.write(buffer.data(), got);
+                if (!out) {
+                    std::cerr << "Write error while merging into: " << out_path << "\n";
+                    return false;
+                }
+            }
+        }
+        if (in.bad()) {
+            std::cerr << "Read error while merging shard: " << shard << "\n";
+            return false;
+        }
+    }
+
+    out.flush();
+    if (!out) {
+        std::cerr << "Flush error on merged output file: " << out_path << "\n";
+        return false;
+    }
+    out.close();
+
+    // Remove temporary shard files after successful merge.
+    for (const std::string& shard : shard_paths) {
+        std::error_code ec;
+        std::filesystem::remove(shard, ec);
+        if (ec) {
+            std::cerr << "Warning: failed to remove shard " << shard << ": " << ec.message() << "\n";
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 DataRecord encode_record(const Position& pos, int white_score, int white_result) {
@@ -232,182 +510,117 @@ int run_datagen(const DatagenConfig& cfg) {
         std::cerr << "Invalid datagen parameters.\n";
         return 1;
     }
-
-    std::ofstream out(cfg.out_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        std::cerr << "Failed to open output file: " << cfg.out_path << "\n";
+    if (cfg.threads == 0) {
+        std::cerr << "Invalid threads value: must be >= 1.\n";
         return 1;
     }
 
-    Searcher searcher(DATAGEN_TT_MB);
-    Rng rng(cfg.seed);
+    // Initialize shared read-only lookup tables before spawning worker threads.
+    init_bitboards();
+    init_zobrist();
+    init_eval();
 
-    std::uint64_t wins = 0;
-    std::uint64_t draws = 0;
-    std::uint64_t losses = 0;
-    std::uint64_t positions_saved = 0;
-    std::uint64_t total_plies = 0;
+    unsigned int hw_threads = std::thread::hardware_concurrency();
+    std::size_t active_threads = static_cast<std::size_t>(std::min<std::uint64_t>(cfg.threads, cfg.games));
 
+    std::cout << "datagen starting: games=" << cfg.games
+              << " nodes=" << cfg.nodes
+              << " seed=" << cfg.seed
+              << " threads=" << active_threads;
+    if (cfg.threads > cfg.games) {
+        std::cout << " (clamped from " << cfg.threads << ")";
+    }
+    std::cout << " (hardware_concurrency=" << hw_threads << ")"
+              << " random_plies=" << cfg.random_plies
+              << " out=" << cfg.out_path << "\n" << std::flush;
+
+    std::vector<std::string> shard_paths(active_threads);
+    std::vector<WorkerStats> worker_stats(active_threads);
+    std::vector<std::thread> workers;
+    workers.reserve(active_threads);
+
+    SharedProgress progress;
     auto t0 = std::chrono::steady_clock::now();
 
-    struct PendingSample {
-        Position pos;
-        int white_score;
-    };
+    std::uint64_t base_games = cfg.games / active_threads;
+    std::uint64_t extra_games = cfg.games % active_threads;
 
-    std::vector<PendingSample> game_samples;
-    std::vector<std::uint64_t> history;
-    game_samples.reserve(MAX_GAME_PLIES);
-    history.reserve(MAX_GAME_PLIES + 64);
+    for (std::size_t i = 0; i < active_threads; ++i) {
+        std::uint64_t my_games = base_games + (i < extra_games ? 1ULL : 0ULL);
+        std::uint64_t my_seed = derive_thread_seed(cfg.seed, i, active_threads);
+        shard_paths[i] = cfg.out_path + ".part" + std::to_string(i);
 
-    SearchLimits fixed_limits;
-    fixed_limits.nodes = cfg.nodes;
-
-    for (std::uint64_t g = 0; g < cfg.games; ++g) {
-        Position pos;
-        MoveList legal;
-
-        // Play random_plies uniformly random legal moves; retry if game ends early.
-        while (true) {
-            pos.set_fen(STARTPOS_FEN);
-            history.clear();
-            history.push_back(pos.hash());
-
-            bool ended_early = false;
-            for (int rp = 0; rp < cfg.random_plies; ++rp) {
-                generate_legal(pos, legal);
-                if (legal.empty() || pos.halfmove_clock() >= 100 || is_threefold_repetition(pos, history)) {
-                    ended_early = true;
-                    break;
-                }
-                std::size_t idx = static_cast<std::size_t>(rng.next_bound(legal.size()));
-                Undo undo;
-                pos.make_move(legal[idx], undo);
-                history.push_back(pos.hash());
-            }
-
-            if (!ended_early) {
-                generate_legal(pos, legal);
-                if (!legal.empty() && pos.halfmove_clock() < 100 && !is_threefold_repetition(pos, history)) {
-                    break;
-                }
-            }
-        }
-
-        searcher.new_game();
-        game_samples.clear();
-
-        int game_result = 0; // +1 White win, 0 draw, -1 Black win
-        int white_win_plies = 0;
-        int black_win_plies = 0;
-        int draw_plies = 0;
-        int total_game_plies = cfg.random_plies;
-        int searched_ply = 0;
-
-        while (true) {
-            generate_legal(pos, legal);
-            bool in_check = pos.in_check(pos.side_to_move());
-
-            // Check normal game terminations (checkmate takes precedence over 50-move).
-            if (legal.empty()) {
-                game_result = in_check
-                    ? (pos.side_to_move() == WHITE ? -1 : 1)
-                    : 0;
-                break;
-            }
-            if (pos.halfmove_clock() >= 100 || is_threefold_repetition(pos, history)) {
-                game_result = 0;
-                break;
-            }
-            if (total_game_plies >= MAX_GAME_PLIES) {
-                game_result = 0;
-                break;
-            }
-
-            SearchResult sr = searcher.search(pos, history, fixed_limits);
-            Move best_move = sr.best_move;
-            int white_score = (pos.side_to_move() == WHITE) ? sr.score : -sr.score;
-
-            // Record quiet positions after the opening skip window.
-            if (searched_ply >= SKIP_OPENING_SEARCHED_PLIES &&
-                !in_check &&
-                !best_move.is_capture()) {
-                game_samples.push_back(PendingSample{pos, white_score});
-            }
-
-            // Adjudication: resign if |score| > 1000cp for 4 consecutive plies.
-            if (white_score > RESIGN_SCORE_CP) {
-                ++white_win_plies;
-                black_win_plies = 0;
-                draw_plies = 0;
-            } else if (white_score < -RESIGN_SCORE_CP) {
-                ++black_win_plies;
-                white_win_plies = 0;
-                draw_plies = 0;
-            } else {
-                white_win_plies = 0;
-                black_win_plies = 0;
-            }
-
-            if (white_win_plies >= RESIGN_CONSEC_PLIES) {
-                game_result = 1;
-                break;
-            }
-            if (black_win_plies >= RESIGN_CONSEC_PLIES) {
-                game_result = -1;
-                break;
-            }
-
-            // Adjudication: draw if |score| <= 5cp for 20 consecutive plies after move 40.
-            if (pos.fullmove_number() >= DRAW_MIN_FULLMOVE && std::abs(white_score) <= DRAW_SCORE_CP) {
-                if (++draw_plies >= DRAW_CONSEC_PLIES) {
-                    game_result = 0;
-                    break;
-                }
-            } else {
-                draw_plies = 0;
-            }
-
-            // Add small score noise / near-best choice for the first 10 searched moves.
-            Move move_to_play = best_move;
-            if (searched_ply < DIVERGE_SEARCHED_PLIES) {
-                move_to_play = pick_divergent_move(
-                    pos, history, legal, searcher, cfg.nodes, best_move, sr.score, rng);
-            }
-
-            Undo undo;
-            pos.make_move(move_to_play, undo);
-            history.push_back(pos.hash());
-            ++searched_ply;
-            ++total_game_plies;
-        }
-
-        // Write all saved quiet samples from this game with the final game result.
-        for (const PendingSample& s : game_samples) {
-            DataRecord rec = encode_record(s.pos, s.white_score, game_result);
-            out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
-        }
-        if (!out) {
-            std::cerr << "Write error while writing to: " << cfg.out_path << "\n";
-            return 1;
-        }
-
-        positions_saved += game_samples.size();
-        total_plies += static_cast<std::uint64_t>(total_game_plies);
-        if (game_result > 0) ++wins;
-        else if (game_result < 0) ++losses;
-        else ++draws;
-
-        std::uint64_t games_done = g + 1;
-        if (games_done % REPORT_EVERY_GAMES == 0 || games_done == cfg.games) {
-            auto now = std::chrono::steady_clock::now();
-            double elapsed_sec = std::chrono::duration<double>(now - t0).count();
-            print_progress(games_done, cfg.games, positions_saved,
-                           wins, draws, losses, total_plies, elapsed_sec);
-        }
+        workers.emplace_back(run_worker,
+                             my_games,
+                             cfg.nodes,
+                             my_seed,
+                             cfg.random_plies,
+                             std::cref(shard_paths[i]),
+                             std::ref(progress),
+                             std::ref(worker_stats[i]));
     }
 
-    out.flush();
+    // Monitor progress on main thread so workers only touch relaxed atomics.
+    std::uint64_t next_report = REPORT_EVERY_GAMES;
+    while (true) {
+        std::uint64_t done = progress.games_done.load(std::memory_order_relaxed);
+        if (done >= next_report && done < cfg.games) {
+            auto now = std::chrono::steady_clock::now();
+            double elapsed_sec = std::chrono::duration<double>(now - t0).count();
+            print_progress(done,
+                           cfg.games,
+                           progress.positions_saved.load(std::memory_order_relaxed),
+                           progress.wins.load(std::memory_order_relaxed),
+                           progress.draws.load(std::memory_order_relaxed),
+                           progress.losses.load(std::memory_order_relaxed),
+                           progress.total_plies.load(std::memory_order_relaxed),
+                           elapsed_sec);
+            next_report = (done / REPORT_EVERY_GAMES + 1ULL) * REPORT_EVERY_GAMES;
+        }
+        if (done >= cfg.games ||
+            progress.workers_finished.load(std::memory_order_acquire) >= active_threads) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    for (std::thread& t : workers) {
+        t.join();
+    }
+
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+
+    bool all_ok = true;
+    std::uint64_t total_positions = 0;
+    std::uint64_t total_wins = 0;
+    std::uint64_t total_draws = 0;
+    std::uint64_t total_losses = 0;
+    std::uint64_t total_plies = 0;
+
+    for (std::size_t i = 0; i < active_threads; ++i) {
+        if (!worker_stats[i].ok) {
+            std::cerr << "Worker " << i << " error: " << worker_stats[i].error << "\n";
+            all_ok = false;
+        }
+        total_positions += worker_stats[i].positions_saved;
+        total_wins += worker_stats[i].wins;
+        total_draws += worker_stats[i].draws;
+        total_losses += worker_stats[i].losses;
+        total_plies += worker_stats[i].total_plies;
+    }
+
+    if (!all_ok) {
+        return 1;
+    }
+
+    print_progress(cfg.games, cfg.games, total_positions,
+                   total_wins, total_draws, total_losses, total_plies, elapsed_sec);
+
+    if (!merge_shards(cfg.out_path, shard_paths)) {
+        return 1;
+    }
+
     return 0;
 }
 

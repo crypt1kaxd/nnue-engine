@@ -28,6 +28,7 @@ struct DatagenConfig {
     std::uint64_t seed = 1;
     std::string out_path;
     int random_plies = 8;
+    std::uint64_t threads = 1;
 };
 
 DataRecord encode_record(const Position& pos, int white_score, int white_result);

@@ -100,7 +100,7 @@ void print_usage(const char* prog) {
               << "  " << prog << " perft --verify <depth> [fen]\n"
               << "  " << prog << " divide <depth> [fen]\n"
               << "  " << prog << " fen [fen]\n"
-              << "  " << prog << " datagen games=<N> nodes=<N> seed=<N> out=<file> [random_plies=<N>]\n"
+              << "  " << prog << " datagen games=<N> nodes=<N> seed=<N> out=<file> [threads=<N>] [random_plies=<N>]\n"
               << "  " << prog << " dump <file> <count>\n";
 }
 
@@ -253,6 +253,11 @@ int main(int argc, char* argv[]) {
                     return 1;
                 }
                 cfg.random_plies = static_cast<int>(rp);
+            } else if (key == "threads") {
+                if (!parse_u64(val, cfg.threads) || cfg.threads == 0) {
+                    std::cerr << "Invalid threads value (must be an integer >= 1): " << val << "\n";
+                    return 1;
+                }
             } else {
                 std::cerr << "Unknown datagen argument: " << key << "\n";
                 return 1;
